@@ -2,6 +2,90 @@
 Changelog for package serial
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+2.0.1
+-----
+* Fixed: ``cancelRead`` on Linux never woke the reader (1-byte write to an
+  eventfd, which needs 8 bytes), and ``read`` went on waiting for its own
+  timeout; it now returns at once. Windows: a read cancelled by
+  ``CancelIoEx`` returns what was read instead of throwing.
+* Fixed: on Linux an ``EIO`` from ``read`` (a USB adapter unplugged) was
+  swallowed as a "framing error"; it is reported as a disconnect again
+  (``SerialException``), as in 1.x.
+* Fixed: RS-485 mode, XON / XOFF characters, exclusive access and low
+  latency were applied only to an open port and lost at the next open;
+  on Windows any reconfigure (a new baud rate) dropped RS-485 and the
+  XON / XOFF characters. They are kept and applied again. Windows:
+  switching RS-485 off gave RTS a fixed "off"; RTS now goes back to the
+  flow control and to the last ``setRTS`` level, which also survives a
+  reconfigure.
+* Added ``getLineErrorCounts`` (``LineErrorCounts``: totals since open).
+  Linux uses the driver's ``TIOCGICOUNT`` counters; ``getLineErrors`` on
+  Linux now reports real errors (before, only the ``EIO`` case above).
+* Added ``getNativeHandle`` (the port's ``HANDLE`` / file descriptor).
+* Fixed: hotplug - a program ending without unregistering crashed
+  (``std::terminate`` from a running global thread); a callback may now
+  unregister itself. Windows uses device notifications instead of
+  listing the ports every second; Linux without libudev compares the
+  port list instead of refusing (-1).
+* Windows ``list_ports``: the new ``PortInfo`` strings (maker, product,
+  location, driver, serial number) are cut at their real length and only
+  read from string properties; an empty name converts safely.
+* Windows ``PortInfo::serial_number``: read from USB and FTDI instance ids
+  only (it was "0000" for FTDI adapters and "0" for built-in ports).
+* Visual Studio: the Release libraries (static and DLL) are built without
+  whole-program optimization (``/GL``), so they link with any later compiler
+  version (a ``/GL`` library fails with C1047 on another version).
+* Documentation matches the code: ``waitReadable`` / ``waitForModemChange``
+  check every few ms on Windows (no overlapped ``WaitCommEvent``),
+  ``setLowLatency`` is a no-op on Windows.
+* Tests: ``cancelRead`` must return within 1 s (it passed after the whole
+  60 s timeout); a vanished device makes ``read`` throw; settings made
+  before ``open`` apply; a pty has no line error counters.
+
+2.0.0
+-----
+* Cross-platform optimization pass. Fully backward compatible: no
+  existing Serial method signature or PortInfo field was changed or
+  removed; all additions are purely additive.
+* Windows: ``waitReadable``, ``waitByteTimes`` and ``sendBreak`` now
+  work (previously threw).
+* Windows: driver-side input/output buffer enlarged via ``SetupComm``,
+  tunable through ``setDriverBufferSize``.
+* New ``cancelRead`` method unblocks a reader from another thread.
+  Linux uses an eventfd wake-up multiplexed into the read loop; Windows
+  uses ``CancelIoEx``.
+* Linux: custom baud rates via ``termios2`` / ``BOTHER`` when the
+  kernel supports it, with the legacy ``ASYNC_SPD_CUST`` divisor path
+  kept as a fallback.
+* Linux: ``setExclusive`` (TIOCEXCL / TIOCNXCL), ``setLowLatency``
+  (ASYNC_LOW_LATENCY) and ``setRS485Mode`` (TIOCSRS485) added. Windows
+  implements the RS-485 toggle through ``RTS_CONTROL_TOGGLE``; macOS
+  treats these as no-ops.
+* New ``getLineErrors`` returns and clears an accumulated bitmask of
+  frame/parity/overrun/break/buffer-overflow line errors.
+* New ``waitForModemChange(timeout_ms)`` waits with a bounded timeout.
+* ``setXonXoffChars`` lets callers override the characters used for
+  software flow control.
+* ``PortInfo`` gained ``vid``, ``pid``, ``serial_number``,
+  ``manufacturer``, ``product``, ``location`` and ``driver`` fields,
+  populated from sysfs / Setup API / IOKit respectively (added at the
+  end of the struct to preserve brace-initialization order).
+* New namespace-level ``registerHotplugCallback`` /
+  ``unregisterHotplugCallback``. Linux uses libudev when available
+  (``SERIAL_HAVE_LIBUDEV``); Windows and macOS poll
+  ``list_ports`` from a background worker.
+* Modernized CMake (3.15+): shared and static builds, install / export
+  with ``serialTargets.cmake`` and version config, libudev detection
+  through pkg-config, catkin shim retained for ROS 1.
+* Added ``serial::version()``, ``version_major``, ``version_minor``,
+  ``version_patch``, ``version_commits``. The runtime version string is
+  ``"2.0.0+<commits>"``.
+* Added a Windows macro-compat header (``serial/impl/win_compat.h``) so
+  ``<windows.h>`` macros such as ``small``, ``ERROR`` and ``interface``
+  do not leak into the serial API or downstream consumers.
+* Added pty-based tests on Linux and a GitHub Actions workflow building
+  on Linux and Windows.
+
 1.2.1 (2015-04-21)
 ------------------
 * Removed the use of a C++11 feature for compatibility with older browsers.

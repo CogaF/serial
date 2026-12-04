@@ -43,12 +43,55 @@
 #include <sstream>
 #include <exception>
 #include <stdexcept>
+#include <functional>
 #include <serial/v8stdint.h>
+
+/* Export / import macro.
+ *
+ *   SERIAL_BUILD_DLL : set by the serial project when producing a DLL.
+ *   SERIAL_USE_DLL   : set by consumers that link against the DLL.
+ *   neither set      : static-library build; no decoration.
+ */
+#if defined(_WIN32)
+#  if defined(SERIAL_BUILD_DLL)
+#    define SERIAL_API __declspec(dllexport)
+#  elif defined(SERIAL_USE_DLL)
+#    define SERIAL_API __declspec(dllimport)
+#  else
+#    define SERIAL_API
+#  endif
+#else
+#  define SERIAL_API
+#endif
 
 #define THROW(exceptionClass, message) throw exceptionClass(__FILE__, \
 __LINE__, (message) )
 
 namespace serial {
+
+/*!
+ * Bitmask flags returned by Serial::getLineErrors(). Values are
+ * accumulated between calls and cleared on read.
+ */
+enum LineError : uint32_t {
+  line_error_frame           = 1u << 0,
+  line_error_parity          = 1u << 1,
+  line_error_overrun         = 1u << 2,
+  line_error_break           = 1u << 3,
+  line_error_buffer_overflow = 1u << 4
+};
+
+/*!
+ * Line error totals since the port was opened (Serial::getLineErrorCounts).
+ */
+struct LineErrorCounts {
+  uint64_t frame;            /*!< framing errors (wrong stop bit: baud rate or format) */
+  uint64_t parity;           /*!< parity errors */
+  uint64_t overrun;          /*!< the UART received a byte before the last was read */
+  uint64_t brk;              /*!< breaks received */
+  uint64_t buffer_overflow;  /*!< the driver's input buffer was full: bytes lost */
+  LineErrorCounts () : frame (0), parity (0), overrun (0), brk (0), buffer_overflow (0) {}
+};
 
 /*!
  * Enumeration defines the possible bytesizes for the serial port.
@@ -144,7 +187,7 @@ struct Timeout {
 /*!
  * Class that provides a portable serial port interface.
  */
-class Serial {
+class SERIAL_API Serial {
 public:
   /*!
    * Creates a Serial object and opens the port if a port is specified,
@@ -216,6 +259,18 @@ public:
   bool
   isOpen () const;
 
+#if defined(_WIN32)
+  typedef void* NativeHandle; /*!< the port's HANDLE */
+#else
+  typedef int NativeHandle;   /*!< the port's file descriptor */
+#endif
+  /*! Gets the operating system handle of the port (INVALID_HANDLE_VALUE / -1 while closed), for
+   * what the library does not offer (e.g. ClearCommError, TIOCGICOUNT: line errors, received breaks).
+   * Do not close it.
+   */
+  NativeHandle
+  getNativeHandle () const;
+
   /*! Closes the serial port. */
   void
   close ();
@@ -227,7 +282,10 @@ public:
   /*! Block until there is serial data to read or read_timeout_constant
    * number of milliseconds have elapsed. The return value is true when
    * the function exits with the port in a readable state, false otherwise
-   * (due to timeout or select interruption). */
+   * (due to timeout, select interruption or cancelRead). POSIX: select on
+   * the port. Windows: the input queue is checked every 5 ms (the port is
+   * not opened for overlapped I/O, which a WaitCommEvent with a timeout
+   * would need). */
   bool
   waitReadable ();
 
@@ -655,6 +713,84 @@ public:
   bool
   getCD ();
 
+  /*! Returns the LineError bitmask of the errors seen since the last call
+   * and clears it. See serial::LineError. */
+  uint32_t
+  getLineErrors ();
+
+  /*! Line error totals since the port was opened.
+   *
+   * Linux: the driver's own counters (TIOCGICOUNT) - every error is counted.
+   * Windows: ClearCommError, read here and while waiting for data - each
+   * error type counts once per reading, so several errors between two
+   * readings count as one. Returns false (and leaves totals unchanged) when
+   * the driver cannot tell (e.g. a pty, some USB adapters on Linux) or on
+   * other platforms. */
+  bool
+  getLineErrorCounts (LineErrorCounts &totals);
+
+  /*! Wait for a change on any of CTS/DSR/RI/CD, bounded by timeout_ms.
+   *
+   * Returns true if a change was observed, false on timeout. The lines are
+   * read every 2 ms (POSIX, TIOCMGET) or 5 ms (Windows, GetCommModemStatus):
+   * a timed TIOCMIWAIT / WaitCommEvent is not available on a port opened
+   * this way. For a wait without timeout see waitForChange(). */
+  bool
+  waitForModemChange (uint32_t timeout_ms);
+
+  /*! Enable RS-485 half-duplex RTS toggling.
+   *
+   * Linux: TIOCSRS485 with SER_RS485_ENABLED and SER_RS485_RTS_ON_SEND
+   * plus the supplied before/after send delays (microseconds).
+   * Windows: switches DCB.fRtsControl to RTS_CONTROL_TOGGLE on next
+   * reconfigure. macOS: no-op. */
+  void
+  setRS485Mode (bool enabled,
+                uint32_t rts_delay_before_send_us = 0,
+                uint32_t rts_delay_after_send_us = 0);
+
+  /*! Reports whether RS-485 mode is currently enabled. */
+  bool
+  getRS485Mode () const;
+
+  /*! Enable or disable low-latency mode on the underlying driver.
+   *
+   * Linux: toggles ASYNC_LOW_LATENCY via TIOCGSERIAL/TIOCSSERIAL (kept and
+   * applied again at every open; silently ignored by drivers without it).
+   * Windows and macOS: no-op - on Windows the FTDI latency timer is a
+   * driver setting (Device Manager > Port Settings > Advanced). */
+  void
+  setLowLatency (bool enabled);
+
+  /*! Override the characters used for software flow control.
+   *
+   * Windows: DCB.XonChar / DCB.XoffChar. POSIX: termios c_cc[VSTART] /
+   * c_cc[VSTOP]. Takes effect on the next reconfigure. */
+  void
+  setXonXoffChars (uint8_t xon, uint8_t xoff);
+
+  /*! Request a larger driver-side buffer.
+   *
+   * Windows: SetupComm with in_bytes / out_bytes. POSIX: no-op (buffer
+   * sizes are not application-tunable on standard termios drivers). */
+  void
+  setDriverBufferSize (uint32_t in_bytes, uint32_t out_bytes);
+
+  /*! Request exclusive access to the port.
+   *
+   * Linux: TIOCEXCL / TIOCNXCL. Windows: ports are already opened for
+   * exclusive access, so this is a no-op. macOS: no-op. */
+  void
+  setExclusive (bool enabled);
+
+  /*! Unblock a blocking read from another thread.
+   *
+   * Windows: implemented via CancelIoEx. POSIX: implemented via a wake-up
+   * descriptor (eventfd on Linux, a pipe on macOS) multiplexed into the
+   * read loop. Safe to call on a closed port (no-op). */
+  void
+  cancelRead ();
+
 private:
   // Disable copy constructors
   Serial(const Serial&);
@@ -677,7 +813,19 @@ private:
 
 };
 
-class SerialException : public std::exception
+/* MSVC emits C4251 (std::string member needs dll-interface) and C4275
+ * (std::exception base is not a dll-interface class) for the exception
+ * classes below whenever the header is seen by MSVC with SERIAL_API set
+ * to a dllexport or dllimport. The warnings are harmless when the DLL
+ * and its consumers share compiler/runtime, which is the case for every
+ * configuration this fork ships. The pragma travels with the header so
+ * consumers do not need to add /wd4251 /wd4275 themselves. */
+#if defined(_MSC_VER)
+#  pragma warning(push)
+#  pragma warning(disable: 4251 4275)
+#endif
+
+class SERIAL_API SerialException : public std::exception
 {
   // Disable copy constructors
   SerialException& operator=(const SerialException&);
@@ -695,7 +843,7 @@ public:
   }
 };
 
-class IOException : public std::exception
+class SERIAL_API IOException : public std::exception
 {
   // Disable copy constructors
   IOException& operator=(const IOException&);
@@ -734,7 +882,7 @@ public:
   }
 };
 
-class PortNotOpenedException : public std::exception
+class SERIAL_API PortNotOpenedException : public std::exception
 {
   // Disable copy constructors
   const PortNotOpenedException& operator=(PortNotOpenedException);
@@ -752,6 +900,10 @@ public:
   }
 };
 
+#if defined(_MSC_VER)
+#  pragma warning(pop)
+#endif
+
 /*!
  * Structure that describes a serial device.
  */
@@ -766,6 +918,27 @@ struct PortInfo {
   /*! Hardware ID (e.g. VID:PID of USB serial devices) or "n/a" if not available. */
   std::string hardware_id;
 
+  /*! USB vendor ID as 4-digit lowercase hex (e.g. "0403"), or empty. */
+  std::string vid;
+
+  /*! USB product ID as 4-digit lowercase hex (e.g. "6001"), or empty. */
+  std::string pid;
+
+  /*! Device serial number string, or empty. */
+  std::string serial_number;
+
+  /*! Manufacturer string reported by the device, or empty. */
+  std::string manufacturer;
+
+  /*! Product string reported by the device, or empty. */
+  std::string product;
+
+  /*! Platform-specific USB location string, or empty. */
+  std::string location;
+
+  /*! Driver / service name backing the port if determinable, or empty. */
+  std::string driver;
+
 };
 
 /* Lists the serial ports available on the system
@@ -775,8 +948,37 @@ struct PortInfo {
  *
  * \return vector of serial::PortInfo.
  */
-std::vector<PortInfo>
+SERIAL_API std::vector<PortInfo>
 list_ports();
+
+/*! Callback signature invoked when a serial port is added or removed.
+ *  The added flag is true for a new device, false for a removal. */
+using HotplugCallback = std::function<void(const PortInfo&, bool added)>;
+
+/*! Register a hotplug callback. Returns a non-negative token on success,
+ *  or -1 when hotplug monitoring cannot start. Starts a background monitor
+ *  thread on first registration: Windows - device notifications
+ *  (RegisterDeviceNotification) plus a check every 5 s; Linux - udev events
+ *  (libudev), or the port list compared every second without it; macOS -
+ *  the port list compared every second. The callback runs on that thread:
+ *  a GUI hands the event over to its own thread. It may unregister itself.
+ *  The thread stops when the last callback is unregistered, or at exit. */
+SERIAL_API int registerHotplugCallback (HotplugCallback cb);
+
+/*! Unregister a previously-registered callback. Stops the background
+ *  monitor thread when the last callback is removed. */
+SERIAL_API void unregisterHotplugCallback (int token);
+
+/*! Returns a version string in the form "<major>.<minor>.<patch>+<commits>". */
+SERIAL_API const char* version ();
+/*! Returns the major component of the library version. */
+SERIAL_API uint32_t version_major ();
+/*! Returns the minor component of the library version. */
+SERIAL_API uint32_t version_minor ();
+/*! Returns the patch component of the library version. */
+SERIAL_API uint32_t version_patch ();
+/*! Returns the number of commits reachable from the build HEAD. */
+SERIAL_API uint32_t version_commits ();
 
 } // namespace serial
 

@@ -37,12 +37,16 @@ Serial::SerialImpl::SerialImpl (const string &port, unsigned long baudrate,
                                 flowcontrol_t flowcontrol)
   : port_ (port.begin(), port.end()), fd_ (INVALID_HANDLE_VALUE), is_open_ (false),
     baudrate_ (baudrate), parity_ (parity),
-    bytesize_ (bytesize), stopbits_ (stopbits), flowcontrol_ (flowcontrol)
+    bytesize_ (bytesize), stopbits_ (stopbits), flowcontrol_ (flowcontrol),
+    line_errors_ (0),
+    driver_in_buffer_ (65536), driver_out_buffer_ (65536),
+    xon_char_ (0x11), xoff_char_ (0x13),
+    rs485_enabled_ (false), rts_level_ (-1)
 {
-  if (port_.empty () == false)
-    open ();
   read_mutex = CreateMutex(NULL, false, NULL);
   write_mutex = CreateMutex(NULL, false, NULL);
+  if (port_.empty () == false)
+    open ();
 }
 
 Serial::SerialImpl::~SerialImpl ()
@@ -125,6 +129,11 @@ Serial::SerialImpl::open ()
           }
       }
 
+      // Request a larger driver-side ring buffer for better throughput.
+      // Failure here is not fatal: SetupComm is only a hint to the driver.
+      SetupComm (fd_, driver_in_buffer_, driver_out_buffer_);
+      line_errors_ = 0;
+      line_error_counts_ = LineErrorCounts ();
       reconfigurePort();
       is_open_ = true;
   }
@@ -322,6 +331,14 @@ Serial::SerialImpl::reconfigurePort ()
     dcbSerialParams.fInX = false;
   }
 
+  // software flow control characters (setXonXoffChars)
+  dcbSerialParams.XonChar = static_cast<char>(xon_char_);
+  dcbSerialParams.XoffChar = static_cast<char>(xoff_char_);
+  // RS-485: the driver raises RTS while sending (not with RTS/CTS flow control)
+  if (rs485_enabled_ && flowcontrol_ != flowcontrol_hardware) {
+    dcbSerialParams.fRtsControl = RTS_CONTROL_TOGGLE;
+  }
+
   // activate settings
   if (!SetCommState(fd_, &dcbSerialParams)){
     CloseHandle(fd_);
@@ -337,6 +354,12 @@ Serial::SerialImpl::reconfigurePort ()
   timeouts.WriteTotalTimeoutMultiplier = timeout_.write_timeout_multiplier;
   if (!SetCommTimeouts(fd_, &timeouts)) {
     THROW (IOException, "Error setting timeouts.");
+  }
+
+  // RTS_CONTROL_DISABLE above drops RTS: the level set by setRTS comes back
+  // (not while the driver drives it: RTS/CTS flow control or RS-485).
+  if (rts_level_ != -1 && flowcontrol_ != flowcontrol_hardware && !rs485_enabled_) {
+    EscapeCommFunction (fd_, rts_level_ ? SETRTS : CLRRTS);
   }
 }
 
@@ -381,16 +404,61 @@ Serial::SerialImpl::available ()
 }
 
 bool
-Serial::SerialImpl::waitReadable (uint32_t /*timeout*/)
+Serial::SerialImpl::waitReadable (uint32_t timeout)
 {
-  THROW (IOException, "waitReadable is not implemented on Windows.");
-  return false;
+  if (!is_open_) {
+    throw PortNotOpenedException ("Serial::waitReadable");
+  }
+  // Set the comm event mask up-front so WaitCommEvent reflects the full set
+  // of events the library cares about (RX, modem lines, break and errors).
+  SetCommMask (fd_,
+               EV_RXCHAR | EV_CTS | EV_DSR | EV_RING |
+               EV_RLSD | EV_BREAK | EV_ERR);
+
+  // The device handle in this translation unit is opened in synchronous
+  // mode, so WaitCommEvent is not an overlapped operation here. To honor
+  // the caller's timeout the input queue is polled via ClearCommError in
+  // short slices. ClearCommError's error bits are folded into the
+  // accumulator consumed by getLineErrors(). (polling fallback)
+  DWORD waited = 0;
+  const DWORD step = 5;
+  while (true) {
+    COMSTAT cs = {0};
+    DWORD errs = 0;
+    if (!ClearCommError (fd_, &errs, &cs)) {
+      return false;
+    }
+    foldCommErrors (errs);
+    if (cs.cbInQue > 0) {
+      return true;
+    }
+    if (waited >= timeout) {
+      return false;
+    }
+    DWORD slice = step < (timeout - waited) ? step : (timeout - waited);
+    Sleep (slice);
+    waited += slice;
+  }
 }
 
 void
-Serial::SerialImpl::waitByteTimes (size_t /*count*/)
+Serial::SerialImpl::waitByteTimes (size_t count)
 {
-  THROW (IOException, "waitByteTimes is not implemented on Windows.");
+  if (baudrate_ == 0) {
+    return;
+  }
+  // Approximate transmission time per byte in milliseconds for the current
+  // framing (start bit + data bits + parity bit if any + stop bit(s)).
+  double bits_per_byte = 1.0 + static_cast<double>(bytesize_) + 1.0;
+  if (parity_ != parity_none)                 bits_per_byte += 1.0;
+  if (stopbits_ == stopbits_two)              bits_per_byte += 1.0;
+  else if (stopbits_ == stopbits_one_point_five) bits_per_byte += 0.5;
+
+  double ms = (bits_per_byte / static_cast<double>(baudrate_)) * 1000.0 *
+              static_cast<double>(count);
+  DWORD sleep_ms = static_cast<DWORD>(ms);
+  if (sleep_ms == 0 && count > 0) sleep_ms = 1;
+  Sleep (sleep_ms);
 }
 
 size_t
@@ -399,8 +467,12 @@ Serial::SerialImpl::read (uint8_t *buf, size_t size)
   if (!is_open_) {
     throw PortNotOpenedException ("Serial::read");
   }
-  DWORD bytes_read;
+  DWORD bytes_read = 0;
   if (!ReadFile(fd_, buf, static_cast<DWORD>(size), &bytes_read, NULL)) {
+    if (GetLastError() == ERROR_OPERATION_ABORTED) {
+      // cancelRead() (CancelIoEx): what was read so far, no error.
+      return (size_t) (bytes_read);
+    }
     stringstream ss;
     ss << "Error while reading from the serial port: " << GetLastError();
     THROW (IOException, ss.str().c_str());
@@ -553,9 +625,18 @@ Serial::SerialImpl::flushOutput ()
 }
 
 void
-Serial::SerialImpl::sendBreak (int /*duration*/)
+Serial::SerialImpl::sendBreak (int duration)
 {
-  THROW (IOException, "sendBreak is not supported on Windows.");
+  if (is_open_ == false) {
+    throw PortNotOpenedException ("Serial::sendBreak");
+  }
+  if (!SetCommBreak (fd_)) {
+    THROW (IOException, "Error setting break condition.");
+  }
+  Sleep (duration > 0 ? static_cast<DWORD>(duration) : 0);
+  if (!ClearCommBreak (fd_)) {
+    THROW (IOException, "Error clearing break condition.");
+  }
 }
 
 void
@@ -577,6 +658,7 @@ Serial::SerialImpl::setRTS (bool level)
   if (is_open_ == false) {
     throw PortNotOpenedException ("Serial::setRTS");
   }
+  rts_level_ = level ? 1 : 0;
   if (level) {
     EscapeCommFunction (fd_, SETRTS);
   } else {
@@ -705,6 +787,140 @@ Serial::SerialImpl::writeUnlock()
 {
   if (!ReleaseMutex(write_mutex)) {
     THROW (IOException, "Error releasing write mutex.");
+  }
+}
+
+void
+Serial::SerialImpl::setXonXoffChars (uint8_t xon, uint8_t xoff)
+{
+  xon_char_ = xon;
+  xoff_char_ = xoff;
+  if (is_open_) reconfigurePort ();
+}
+
+void
+Serial::SerialImpl::setRS485Mode (bool enabled,
+                                  uint32_t /*rts_delay_before_send_us*/,
+                                  uint32_t /*rts_delay_after_send_us*/)
+{
+  // Kept and applied by reconfigurePort (also at every open): switching it
+  // off gives RTS back to the flow control and to setRTS.
+  rs485_enabled_ = enabled;
+  if (is_open_) reconfigurePort ();
+}
+
+bool
+Serial::SerialImpl::getRS485Mode () const
+{
+  return rs485_enabled_;
+}
+
+bool
+Serial::SerialImpl::waitForModemChange (uint32_t timeout_ms)
+{
+  if (!is_open_) {
+    throw PortNotOpenedException ("Serial::waitForModemChange");
+  }
+  // Poll GetCommModemStatus against the caller's budget. WaitCommEvent
+  // would require the handle to be opened for overlapped I/O, which the
+  // rest of the implementation does not require. (polling fallback)
+  DWORD previous = 0;
+  if (!GetCommModemStatus (fd_, &previous)) {
+    return false;
+  }
+  DWORD waited = 0;
+  const DWORD step = 5;
+  while (true) {
+    DWORD current = 0;
+    if (!GetCommModemStatus (fd_, &current)) {
+      return false;
+    }
+    const DWORD mask = MS_CTS_ON | MS_DSR_ON | MS_RING_ON | MS_RLSD_ON;
+    if ((previous & mask) != (current & mask)) {
+      return true;
+    }
+    if (waited >= timeout_ms) return false;
+    DWORD slice = step < (timeout_ms - waited) ? step : (timeout_ms - waited);
+    Sleep (slice);
+    waited += slice;
+  }
+}
+
+void
+Serial::SerialImpl::foldCommErrors (DWORD errs)
+{
+  if (errs & CE_FRAME)    { line_errors_ |= serial::line_error_frame;           ++line_error_counts_.frame; }
+  if (errs & CE_RXPARITY) { line_errors_ |= serial::line_error_parity;          ++line_error_counts_.parity; }
+  if (errs & CE_OVERRUN)  { line_errors_ |= serial::line_error_overrun;         ++line_error_counts_.overrun; }
+  if (errs & CE_BREAK)    { line_errors_ |= serial::line_error_break;           ++line_error_counts_.brk; }
+  if (errs & CE_RXOVER)   { line_errors_ |= serial::line_error_buffer_overflow; ++line_error_counts_.buffer_overflow; }
+}
+
+bool
+Serial::SerialImpl::getLineErrorCounts (LineErrorCounts &totals)
+{
+  if (!is_open_) {
+    return false;
+  }
+  DWORD errs = 0;
+  COMSTAT cs = {0};
+  if (ClearCommError (fd_, &errs, &cs)) {
+    foldCommErrors (errs);
+  }
+  totals = line_error_counts_;
+  return true;
+}
+
+uint32_t
+Serial::SerialImpl::getLineErrors ()
+{
+  // Fold in whatever error bits ClearCommError can read now.
+  if (is_open_) {
+    DWORD errs = 0;
+    COMSTAT cs = {0};
+    if (ClearCommError (fd_, &errs, &cs)) {
+      foldCommErrors (errs);
+    }
+  }
+  uint32_t out = line_errors_;
+  line_errors_ = 0;
+  return out;
+}
+
+void
+Serial::SerialImpl::setLowLatency (bool /*enabled*/)
+{
+  // Windows: FTDI's LatencyTimer lives in the registry under HKLM.
+  // Writing it requires elevation and can be refused silently. This hook
+  // is intentionally a no-op by default; applications that need it can
+  // ship their own registry update.
+}
+
+void
+Serial::SerialImpl::setExclusive (bool /*enabled*/)
+{
+  // Windows opens serial ports with no sharing flags (see CreateFileW
+  // call above), which already yields exclusive access. No-op.
+}
+
+void
+Serial::SerialImpl::cancelRead ()
+{
+  if (!is_open_) {
+    return;
+  }
+  // CancelIoEx interrupts any blocking I/O (sync or overlapped) issued on
+  // the handle by any thread.
+  CancelIoEx (fd_, nullptr);
+}
+
+void
+Serial::SerialImpl::setDriverBufferSize (uint32_t in_bytes, uint32_t out_bytes)
+{
+  driver_in_buffer_ = in_bytes;
+  driver_out_buffer_ = out_bytes;
+  if (is_open_) {
+    SetupComm (fd_, driver_in_buffer_, driver_out_buffer_);
   }
 }
 

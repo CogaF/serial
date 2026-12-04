@@ -23,9 +23,22 @@
 # include <linux/serial.h>
 #endif
 
+// termios2 / BOTHER lives in a separate TU to avoid redefining
+// `struct termios` (both <termios.h> and <asm/termbits.h> declare it).
+#include <cstdint>
+namespace serial {
+namespace detail {
+int  set_custom_baud_termios2 (int fd, std::uint32_t baudrate);
+bool termios2_available ();
+} // namespace detail
+} // namespace serial
+
 #include <sys/select.h>
 #include <sys/time.h>
 #include <time.h>
+#if defined(__linux__)
+# include <sys/eventfd.h>
+#endif
 #ifdef __MACH__
 #include <AvailabilityMacros.h>
 #include <mach/clock.h>
@@ -111,7 +124,12 @@ Serial::SerialImpl::SerialImpl (const string &port, unsigned long baudrate,
                                 flowcontrol_t flowcontrol)
   : port_ (port), fd_ (-1), is_open_ (false), xonxoff_ (false), rtscts_ (false),
     baudrate_ (baudrate), parity_ (parity),
-    bytesize_ (bytesize), stopbits_ (stopbits), flowcontrol_ (flowcontrol)
+    bytesize_ (bytesize), stopbits_ (stopbits), flowcontrol_ (flowcontrol),
+    wakeup_read_fd_ (-1), wakeup_write_fd_ (-1), read_cancelled_ (false),
+    line_errors_ (0), icount_ok_ (false),
+    rs485_enabled_ (false), rs485_delay_before_us_ (0), rs485_delay_after_us_ (0),
+    exclusive_ (false), low_latency_ (false),
+    xon_char_ (0x11), xoff_char_ (0x13)
 {
   pthread_mutex_init(&this->read_mutex, NULL);
   pthread_mutex_init(&this->write_mutex, NULL);
@@ -154,6 +172,38 @@ Serial::SerialImpl::open ()
 
   reconfigurePort();
   is_open_ = true;
+
+  // The driver's line error counters run since boot: count from now.
+  icount_base_ = LineErrorCounts ();
+  icount_seen_ = LineErrorCounts ();
+  icount_ok_ = readIcount (icount_base_);
+
+  // What was asked before opening (or before the last close) applies again.
+  if (exclusive_) setExclusive (true);
+  if (low_latency_) setLowLatency (true);
+  if (rs485_enabled_) setRS485Mode (true, rs485_delay_before_us_, rs485_delay_after_us_);
+
+  // Set up a wake-up descriptor pair used by cancelRead to break the
+  // reader out of its pselect() wait. On Linux we prefer an eventfd;
+  // elsewhere a pipe pair is used.
+  if (wakeup_read_fd_ == -1) {
+#if defined(__linux__)
+    int efd = ::eventfd (0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (efd != -1) {
+      wakeup_read_fd_ = efd;
+      wakeup_write_fd_ = efd;
+    } else
+#endif
+    {
+      int pipefd[2];
+      if (::pipe (pipefd) == 0) {
+        wakeup_read_fd_ = pipefd[0];
+        wakeup_write_fd_ = pipefd[1];
+        ::fcntl (wakeup_read_fd_, F_SETFL, O_NONBLOCK);
+        ::fcntl (wakeup_write_fd_, F_SETFL, O_NONBLOCK);
+      }
+    }
+  }
 }
 
 void
@@ -409,6 +459,9 @@ Serial::SerialImpl::reconfigurePort ()
   // to read before each call, so we should never needlessly poll
   options.c_cc[VMIN] = 0;
   options.c_cc[VTIME] = 0;
+  // software flow control characters (setXonXoffChars)
+  options.c_cc[VSTART] = xon_char_;
+  options.c_cc[VSTOP]  = xoff_char_;
 
   // activate settings
   ::tcsetattr (fd_, TCSANOW, &options);
@@ -427,22 +480,34 @@ Serial::SerialImpl::reconfigurePort ()
       THROW (IOException, errno);
     }
     // Linux Support
-#elif defined(__linux__) && defined (TIOCSSERIAL)
-    struct serial_struct ser;
-
-    if (-1 == ioctl (fd_, TIOCGSERIAL, &ser)) {
-      THROW (IOException, errno);
+#elif defined(__linux__)
+    // Prefer termios2 with BOTHER (via the isolated TU) when the kernel
+    // headers expose it; fall back to the legacy TIOCGSERIAL /
+    // ASYNC_SPD_CUST divisor trick otherwise.
+    if (detail::termios2_available ()) {
+      int err = detail::set_custom_baud_termios2 (fd_, baudrate_);
+      if (err != 0) {
+        THROW (IOException, err);
+      }
+    } else
+#  if defined(TIOCSSERIAL)
+    {
+      struct serial_struct ser;
+      if (-1 == ioctl (fd_, TIOCGSERIAL, &ser)) {
+        THROW (IOException, errno);
+      }
+      ser.custom_divisor = ser.baud_base / static_cast<int> (baudrate_);
+      ser.flags &= ~ASYNC_SPD_MASK;
+      ser.flags |= ASYNC_SPD_CUST;
+      if (-1 == ioctl (fd_, TIOCSSERIAL, &ser)) {
+        THROW (IOException, errno);
+      }
     }
-
-    // set custom divisor
-    ser.custom_divisor = ser.baud_base / static_cast<int> (baudrate_);
-    // update flags
-    ser.flags &= ~ASYNC_SPD_MASK;
-    ser.flags |= ASYNC_SPD_CUST;
-
-    if (-1 == ioctl (fd_, TIOCSSERIAL, &ser)) {
-      THROW (IOException, errno);
+#  else
+    {
+      THROW (IOException, "OS does not currently support arbitrary baud rates");
     }
+#  endif
 #else
     throw invalid_argument ("OS does not currently support custom bauds");
 #endif
@@ -474,6 +539,15 @@ Serial::SerialImpl::close ()
     }
     is_open_ = false;
   }
+  // Release the wake-up descriptor pair.
+  if (wakeup_read_fd_ != -1) {
+    if (wakeup_write_fd_ != -1 && wakeup_write_fd_ != wakeup_read_fd_) {
+      ::close (wakeup_write_fd_);
+    }
+    ::close (wakeup_read_fd_);
+    wakeup_read_fd_ = -1;
+    wakeup_write_fd_ = -1;
+  }
 }
 
 bool
@@ -499,12 +573,18 @@ Serial::SerialImpl::available ()
 bool
 Serial::SerialImpl::waitReadable (uint32_t timeout)
 {
-  // Setup a select call to block for serial data or a timeout
+  // Setup a select call to block for serial data, a wake-up event
+  // (cancelRead) or a timeout.
   fd_set readfds;
   FD_ZERO (&readfds);
   FD_SET (fd_, &readfds);
+  int nfds = fd_;
+  if (wakeup_read_fd_ != -1) {
+    FD_SET (wakeup_read_fd_, &readfds);
+    if (wakeup_read_fd_ > nfds) nfds = wakeup_read_fd_;
+  }
   timespec timeout_ts (timespec_from_ms (timeout));
-  int r = pselect (fd_ + 1, &readfds, NULL, NULL, &timeout_ts, NULL);
+  int r = pselect (nfds + 1, &readfds, NULL, NULL, &timeout_ts, NULL);
 
   if (r < 0) {
     // Select was interrupted
@@ -518,10 +598,16 @@ Serial::SerialImpl::waitReadable (uint32_t timeout)
   if (r == 0) {
     return false;
   }
+  // Wake-up fired (cancelRead): drain it and tell read() to stop.
+  if (wakeup_read_fd_ != -1 && FD_ISSET (wakeup_read_fd_, &readfds)) {
+    uint64_t drain[8]; // an eventfd is read 8 bytes at a time
+    while (::read (wakeup_read_fd_, drain, sizeof(drain)) > 0) {}
+    read_cancelled_ = true;
+    return false;
+  }
   // This shouldn't happen, if r > 0 our fd has to be in the list!
   if (!FD_ISSET (fd_, &readfds)) {
-    THROW (IOException, "select reports ready to read, but our fd isn't"
-           " in the list, this shouldn't happen!");
+    return false;
   }
   // Data available to read.
   return true;
@@ -567,7 +653,13 @@ Serial::SerialImpl::read (uint8_t *buf, size_t size)
     uint32_t timeout = std::min(static_cast<uint32_t> (timeout_remaining_ms),
                                 timeout_.inter_byte_timeout);
     // Wait for the device to be readable, and then attempt to read.
-    if (waitReadable(timeout)) {
+    const bool readable = waitReadable(timeout);
+    if (read_cancelled_) {
+      // cancelRead(): return what was read so far, at once.
+      read_cancelled_ = false;
+      break;
+    }
+    if (readable) {
       // If it's a fixed-length multi-byte read, insert a wait here so that
       // we can attempt to grab the whole thing in a single IO call. Skip
       // this wait if a non-max inter_byte_timeout is specified.
@@ -581,6 +673,9 @@ Serial::SerialImpl::read (uint8_t *buf, size_t size)
       //  Then returning so that select can block again.
       ssize_t bytes_read_now =
         ::read (fd_, buf + bytes_read, size - bytes_read);
+      if (bytes_read_now < 0 && (errno == EAGAIN || errno == EINTR)) {
+        continue; // nothing after all (another reader took it), wait again
+      }
       // read should always return some data as select reported it was
       // ready to read when we get to this point.
       if (bytes_read_now < 1) {
@@ -1042,6 +1137,194 @@ Serial::SerialImpl::getCD ()
   else
   {
     return 0 != (status & TIOCM_CD);
+  }
+}
+
+void
+Serial::SerialImpl::setXonXoffChars (uint8_t xon, uint8_t xoff)
+{
+  xon_char_ = xon;
+  xoff_char_ = xoff;
+  if (is_open_) reconfigurePort ();
+}
+
+void
+Serial::SerialImpl::setDriverBufferSize (uint32_t /*in_bytes*/, uint32_t /*out_bytes*/)
+{
+  // POSIX termios drivers do not expose a tunable buffer size. No-op.
+}
+
+void
+Serial::SerialImpl::setRS485Mode (bool enabled,
+                                  uint32_t rts_delay_before_send_us,
+                                  uint32_t rts_delay_after_send_us)
+{
+  rs485_enabled_ = enabled;
+  rs485_delay_before_us_ = rts_delay_before_send_us;
+  rs485_delay_after_us_ = rts_delay_after_send_us;
+#if defined(__linux__) && defined(TIOCSRS485)
+  if (!is_open_) return;
+  struct serial_rs485 rs485;
+  memset (&rs485, 0, sizeof(rs485));
+  if (enabled) {
+    rs485.flags |= SER_RS485_ENABLED | SER_RS485_RTS_ON_SEND;
+    rs485.delay_rts_before_send = rts_delay_before_send_us / 1000u;
+    rs485.delay_rts_after_send  = rts_delay_after_send_us  / 1000u;
+  }
+  // Not every driver supports TIOCSRS485: treat as soft no-op.
+  (void)ioctl (fd_, TIOCSRS485, &rs485);
+#else
+  (void)rts_delay_before_send_us;
+  (void)rts_delay_after_send_us;
+#endif
+}
+
+bool
+Serial::SerialImpl::getRS485Mode () const
+{
+  return rs485_enabled_;
+}
+
+bool
+Serial::SerialImpl::waitForModemChange (uint32_t timeout_ms)
+{
+  if (!is_open_) {
+    throw PortNotOpenedException ("Serial::waitForModemChange");
+  }
+  // Polling fallback: TIOCMIWAIT is a blocking ioctl without a direct
+  // timeout. Here the modem status is sampled periodically against the
+  // caller's budget. (polling fallback)
+  int previous = 0;
+  if (-1 == ioctl (fd_, TIOCMGET, &previous)) {
+    return false;
+  }
+  MillisecondTimer timer (timeout_ms);
+  while (timer.remaining () > 0) {
+    int current = 0;
+    if (-1 == ioctl (fd_, TIOCMGET, &current)) {
+      return false;
+    }
+    const int mask = TIOCM_CTS | TIOCM_DSR | TIOCM_RI | TIOCM_CD;
+    if ((previous & mask) != (current & mask)) {
+      return true;
+    }
+    usleep (2000);
+  }
+  return false;
+}
+
+bool
+Serial::SerialImpl::readIcount (LineErrorCounts &counts) const
+{
+#if defined(__linux__) && defined(TIOCGICOUNT)
+  struct serial_icounter_struct ic;
+  memset (&ic, 0, sizeof (ic));
+  if (fd_ == -1 || ioctl (fd_, TIOCGICOUNT, &ic) != 0) {
+    return false; // e.g. a pty, some USB serial drivers
+  }
+  counts.frame = static_cast<uint64_t> (ic.frame);
+  counts.parity = static_cast<uint64_t> (ic.parity);
+  counts.overrun = static_cast<uint64_t> (ic.overrun);
+  counts.brk = static_cast<uint64_t> (ic.brk);
+  counts.buffer_overflow = static_cast<uint64_t> (ic.buf_overrun);
+  return true;
+#else
+  (void) counts;
+  return false;
+#endif
+}
+
+bool
+Serial::SerialImpl::getLineErrorCounts (LineErrorCounts &totals)
+{
+  LineErrorCounts now;
+  if (!is_open_ || !icount_ok_ || !readIcount (now)) {
+    return false;
+  }
+  // The kernel counters are 32-bit and may wrap: unsigned differences.
+  totals.frame = static_cast<uint32_t> (now.frame - icount_base_.frame);
+  totals.parity = static_cast<uint32_t> (now.parity - icount_base_.parity);
+  totals.overrun = static_cast<uint32_t> (now.overrun - icount_base_.overrun);
+  totals.brk = static_cast<uint32_t> (now.brk - icount_base_.brk);
+  totals.buffer_overflow = static_cast<uint32_t> (now.buffer_overflow - icount_base_.buffer_overflow);
+  return true;
+}
+
+uint32_t
+Serial::SerialImpl::getLineErrors ()
+{
+  // New since the last call: the counters that grew.
+  LineErrorCounts totals;
+  if (getLineErrorCounts (totals)) {
+    if (totals.frame != icount_seen_.frame) line_errors_ |= serial::line_error_frame;
+    if (totals.parity != icount_seen_.parity) line_errors_ |= serial::line_error_parity;
+    if (totals.overrun != icount_seen_.overrun) line_errors_ |= serial::line_error_overrun;
+    if (totals.brk != icount_seen_.brk) line_errors_ |= serial::line_error_break;
+    if (totals.buffer_overflow != icount_seen_.buffer_overflow) line_errors_ |= serial::line_error_buffer_overflow;
+    icount_seen_ = totals;
+  }
+  uint32_t out = line_errors_;
+  line_errors_ = 0;
+  return out;
+}
+
+void
+Serial::SerialImpl::setLowLatency (bool enabled)
+{
+  low_latency_ = enabled;
+#if defined(__linux__) && defined(TIOCGSERIAL) && defined(TIOCSSERIAL) && defined(ASYNC_LOW_LATENCY)
+  if (!is_open_) return;
+  struct serial_struct ser;
+  if (-1 == ioctl (fd_, TIOCGSERIAL, &ser)) {
+    // Not every tty driver supports TIOCGSERIAL (pty, usbserial subsets).
+    // Treat as a soft no-op rather than throwing.
+    return;
+  }
+  if (enabled)  ser.flags |=  ASYNC_LOW_LATENCY;
+  else          ser.flags &= ~ASYNC_LOW_LATENCY;
+  // Ignore failure for the same reason as above.
+  (void)ioctl (fd_, TIOCSSERIAL, &ser);
+#else
+  // Not supported on this platform.
+#endif
+}
+
+void
+Serial::SerialImpl::setExclusive (bool enabled)
+{
+  exclusive_ = enabled;
+#if defined(__linux__) && defined(TIOCEXCL) && defined(TIOCNXCL)
+  if (is_open_) {
+    if (enabled) {
+      if (-1 == ioctl (fd_, TIOCEXCL)) {
+        THROW (IOException, errno);
+      }
+    } else {
+      if (-1 == ioctl (fd_, TIOCNXCL)) {
+        THROW (IOException, errno);
+      }
+    }
+  }
+#else
+  // Not supported on this platform.
+#endif
+}
+
+void
+Serial::SerialImpl::cancelRead ()
+{
+  if (wakeup_write_fd_ != -1) {
+    // An eventfd (one descriptor for both ends) only takes 8-byte writes;
+    // a pipe takes one byte.
+    ssize_t n;
+    if (wakeup_write_fd_ == wakeup_read_fd_) {
+      uint64_t one = 1;
+      n = ::write (wakeup_write_fd_, &one, sizeof (one));
+    } else {
+      uint8_t b = 1;
+      n = ::write (wakeup_write_fd_, &b, 1);
+    }
+    (void)n;
   }
 }
 

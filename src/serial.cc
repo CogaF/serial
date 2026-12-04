@@ -1,6 +1,13 @@
 /* Copyright 2012 William Woodall and John Harrison */
 #include <algorithm>
 
+#ifndef SERIAL_VERSION_STRING
+#  define SERIAL_VERSION_STRING "2.0.1+0"
+#endif
+#ifndef SERIAL_COMMIT_COUNT
+#  define SERIAL_COMMIT_COUNT 0
+#endif
+
 #if !defined(_WIN32) && !defined(__OpenBSD__) && !defined(__FreeBSD__)
 # include <alloca.h>
 #endif
@@ -93,6 +100,12 @@ bool
 Serial::isOpen () const
 {
   return pimpl_->isOpen ();
+}
+
+Serial::NativeHandle
+Serial::getNativeHandle () const
+{
+  return pimpl_->getNativeHandle ();
 }
 
 size_t
@@ -297,7 +310,16 @@ Serial::setPort (const string &port)
 std::wstring
 Serial::getPort () const
 {
+#if defined(_WIN32)
+  // On Windows the pimpl already stores the port name as std::wstring.
   return pimpl_->getPort ();
+#else
+  // The POSIX pimpl stores it as std::string; serial-port names are
+  // ASCII (/dev/ttyS0, …) so a per-char widening is safe. gcc rejects
+  // the implicit conversion that MSVC accepts, so widen explicitly.
+  const std::string s = pimpl_->getPort ();
+  return std::wstring (s.begin (), s.end ());
+#endif
 }
 
 void
@@ -434,3 +456,66 @@ bool Serial::getCD ()
 {
   return pimpl_->getCD ();
 }
+
+void Serial::cancelRead ()
+{
+  pimpl_->cancelRead ();
+}
+
+void Serial::setExclusive (bool enabled)
+{
+  pimpl_->setExclusive (enabled);
+}
+
+void Serial::setLowLatency (bool enabled)
+{
+  pimpl_->setLowLatency (enabled);
+}
+
+uint32_t Serial::getLineErrors ()
+{
+  return pimpl_->getLineErrors ();
+}
+
+bool Serial::getLineErrorCounts (LineErrorCounts &totals)
+{
+  return pimpl_->getLineErrorCounts (totals);
+}
+
+bool Serial::waitForModemChange (uint32_t timeout_ms)
+{
+  return pimpl_->waitForModemChange (timeout_ms);
+}
+
+void Serial::setRS485Mode (bool enabled,
+                           uint32_t rts_delay_before_send_us,
+                           uint32_t rts_delay_after_send_us)
+{
+  pimpl_->setRS485Mode (enabled, rts_delay_before_send_us,
+                        rts_delay_after_send_us);
+}
+
+bool Serial::getRS485Mode () const
+{
+  return pimpl_->getRS485Mode ();
+}
+
+void Serial::setXonXoffChars (uint8_t xon, uint8_t xoff)
+{
+  pimpl_->setXonXoffChars (xon, xoff);
+}
+
+void Serial::setDriverBufferSize (uint32_t in_bytes, uint32_t out_bytes)
+{
+  pimpl_->setDriverBufferSize (in_bytes, out_bytes);
+}
+
+namespace serial {
+
+const char* version ()        { return SERIAL_VERSION_STRING; }
+uint32_t    version_major ()  { return 2; }
+uint32_t    version_minor ()  { return 0; }
+uint32_t    version_patch ()  { return 1; }
+uint32_t    version_commits () { return static_cast<uint32_t>(SERIAL_COMMIT_COUNT); }
+
+} // namespace serial
